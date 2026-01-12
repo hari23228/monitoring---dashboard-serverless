@@ -1,0 +1,22 @@
+{
+  "name": "observability-backend",
+  "version": "1.0.0",
+  "description": "AWS Lambda backend for Enterprise Observability Console",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [
+    "observability",
+    "monitoring",
+    "aws",
+    "lambda",
+    "cloudwatch"
+  ],
+  "author": "DevOps Team",
+  "license": "MIT",
+  "dependencies": {
+    "aws-sdk": "^2.1500.0",
+    "uuid": "^9.0.1"
+  }
+}

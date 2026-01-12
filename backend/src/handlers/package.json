@@ -1,0 +1,9 @@
+{
+  "name": "observability-handlers",
+  "version": "1.0.0",
+  "description": "Lambda handlers for observability backend",
+  "dependencies": {
+    "aws-sdk": "^2.1500.0",
+    "uuid": "^9.0.1"
+  }
+}

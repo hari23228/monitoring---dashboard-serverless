@@ -1,0 +1,560 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Enterprise Observability Console - Serverless Backend
+
+Parameters:
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues:
+      - production
+      - staging
+      - development
+    Description: Deployment environment
+  
+  CloudWatchNamespace:
+    Type: String
+    Default: ObservabilityPlatform
+    Description: CloudWatch metrics namespace prefix
+
+Globals:
+  Function:
+    Timeout: 30
+    Runtime: nodejs18.x
+    MemorySize: 512
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref Environment
+        CW_NAMESPACE: !Sub '${CloudWatchNamespace}/${Environment}'
+        LOG_GROUP: !Sub '/aws/observability/${Environment}'
+        INCIDENTS_TABLE: !Ref IncidentsTable
+        ALERT_CONFIG_TABLE: !Ref AlertConfigTable
+        AUDIT_LOG_TABLE: !Ref AuditLogTable
+        SERVICE_HEALTH_TABLE: !Ref ServiceHealthTable
+        SNS_CRITICAL_TOPIC: !Ref CriticalAlertsTopic
+        SNS_WARNING_TOPIC: !Ref WarningAlertsTopic
+    Architectures:
+      - x86_64
+
+Resources:
+  # ==================== DynamoDB Tables ====================
+  
+  IncidentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'observability-incidents-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: incidentId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: startTime
+          AttributeType: S
+        - AttributeName: environment
+          AttributeType: S
+      KeySchema:
+        - AttributeName: incidentId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: status-startTime-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: startTime
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: environment-startTime-index
+          KeySchema:
+            - AttributeName: environment
+              KeyType: HASH
+            - AttributeName: startTime
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Application
+          Value: ObservabilityConsole
+
+  AlertConfigTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'observability-alert-config-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: alertId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: alertId
+          KeyType: HASH
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  AuditLogTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'observability-audit-log-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: logId
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: 'N'
+      KeySchema:
+        - AttributeName: logId
+          KeyType: HASH
+        - AttributeName: timestamp
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        Enabled: true
+        AttributeName: ttl
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  ServiceHealthTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'observability-service-health-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: serviceName
+          AttributeType: S
+      KeySchema:
+        - AttributeName: serviceName
+          KeyType: HASH
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==================== SNS Topics ====================
+  
+  CriticalAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'observability-critical-alerts-${Environment}'
+      DisplayName: Critical Alerts for Observability Platform
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  WarningAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'observability-warnings-${Environment}'
+      DisplayName: Warning Alerts for Observability Platform
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==================== Lambda Functions ====================
+  
+  HealthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'observability-health-${Environment}'
+      CodeUri: src/handlers/
+      Handler: health.handler
+      Description: Health check endpoint
+      Policies:
+        - CloudWatchReadOnlyAccess
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /health
+            Method: GET
+
+  MetricsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'observability-metrics-${Environment}'
+      CodeUri: src/handlers/
+      Handler: metrics.handler
+      Description: Fetch CloudWatch metrics
+      Policies:
+        - CloudWatchReadOnlyAccess
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /metrics
+            Method: GET
+
+  AlertsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'observability-alerts-${Environment}'
+      CodeUri: src/handlers/
+      Handler: alerts.handler
+      Description: List active CloudWatch alarms
+      Policies:
+        - CloudWatchReadOnlyAccess
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /alerts
+            Method: GET
+
+  LogsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'observability-logs-${Environment}'
+      CodeUri: src/handlers/
+      Handler: logs.handler
+      Description: Fetch CloudWatch logs
+      Policies:
+        - CloudWatchLogsReadOnlyAccess
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /logs
+            Method: GET
+
+  IncidentsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'observability-incidents-${Environment}'
+      CodeUri: src/handlers/
+      Handler: incidents.handler
+      Description: Manage incidents
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref IncidentsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AuditLogTable
+      Events:
+        ListIncidents:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /incidents
+            Method: GET
+        AcknowledgeIncident:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /incidents/{id}/acknowledge
+            Method: POST
+        ResolveIncident:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /incidents/{id}/resolve
+            Method: POST
+        AddNote:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /incidents/{id}/notes
+            Method: POST
+
+  ServicesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'observability-services-${Environment}'
+      CodeUri: src/handlers/
+      Handler: services.handler
+      Description: Manage service health
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ServiceHealthTable
+        - CloudWatchReadOnlyAccess
+      Events:
+        ListServices:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /services
+            Method: GET
+        UpdateService:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /services
+            Method: POST
+
+  BusinessImpactFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'observability-business-impact-${Environment}'
+      CodeUri: src/handlers/
+      Handler: business-impact.handler
+      Description: Calculate business impact metrics
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref IncidentsTable
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /business-impact
+            Method: GET
+
+  RCAFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'observability-rca-${Environment}'
+      CodeUri: src/handlers/
+      Handler: rca.handler
+      Description: Root cause analysis
+      Policies:
+        - CloudWatchReadOnlyAccess
+        - CloudWatchLogsReadOnlyAccess
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /root-cause-insights
+            Method: GET
+
+  AlertConfigFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'observability-alert-config-${Environment}'
+      CodeUri: src/handlers/
+      Handler: alert-config.handler
+      Description: Manage alert configurations
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AlertConfigTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - cloudwatch:PutMetricAlarm
+                - cloudwatch:DeleteAlarms
+                - cloudwatch:DescribeAlarms
+              Resource: '*'
+      Events:
+        ListConfigs:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /alert-config
+            Method: GET
+        CreateConfig:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /alert-config
+            Method: POST
+        UpdateConfig:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /alert-config
+            Method: PUT
+        DeleteConfig:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /alert-config
+            Method: DELETE
+
+  AuditFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'observability-audit-${Environment}'
+      CodeUri: src/handlers/
+      Handler: audit.handler
+      Description: Retrieve audit logs
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref AuditLogTable
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /audit-logs
+            Method: GET
+
+  SimulateErrorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'observability-simulate-error-${Environment}'
+      CodeUri: src/handlers/
+      Handler: simulate-error.handler
+      Description: Simulate errors for testing
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - cloudwatch:PutMetricData
+              Resource: '*'
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ObservabilityApi
+            Path: /simulate-error
+            Method: POST
+
+  AlarmHandlerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'observability-alarm-handler-${Environment}'
+      CodeUri: src/handlers/
+      Handler: alarm-handler.handler
+      Description: Handle CloudWatch alarm events
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref IncidentsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AuditLogTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt CriticalAlertsTopic.TopicName
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt WarningAlertsTopic.TopicName
+      Events:
+        AlarmEvent:
+          Type: SNS
+          Properties:
+            Topic: !Ref CloudWatchAlarmTopic
+
+  # ==================== API Gateway ====================
+  
+  ObservabilityApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub 'observability-api-${Environment}'
+      StageName: !Ref Environment
+      Cors:
+        AllowOrigin: "'*'"
+        AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token,X-User-Role,X-User-Email,X-Environment'"
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+      Auth:
+        ApiKeyRequired: false
+      Tags:
+        Environment: !Ref Environment
+
+  # ==================== CloudWatch Alarm Trigger Topic ====================
+  
+  CloudWatchAlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'cloudwatch-alarms-${Environment}'
+      DisplayName: CloudWatch Alarms Trigger Topic
+      Subscription:
+        - Protocol: lambda
+          Endpoint: !GetAtt AlarmHandlerFunction.Arn
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  AlarmHandlerPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlarmHandlerFunction
+      Action: lambda:InvokeFunction
+      Principal: sns.amazonaws.com
+      SourceArn: !Ref CloudWatchAlarmTopic
+
+  # ==================== CloudWatch Alarms ====================
+  
+  HighErrorRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Environment}-high-error-rate'
+      AlarmDescription: 'Triggers when error count exceeds 50 in 5 minutes'
+      MetricName: ErrorCount
+      Namespace: !Sub '${CloudWatchNamespace}/${Environment}'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 50
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref CloudWatchAlarmTopic
+      TreatMissingData: notBreaching
+
+  HighCPUAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Environment}-high-cpu'
+      AlarmDescription: 'Triggers when CPU utilization exceeds 80%'
+      MetricName: CPUUtilization
+      Namespace: !Sub '${CloudWatchNamespace}/${Environment}'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref CloudWatchAlarmTopic
+      TreatMissingData: notBreaching
+
+  HighMemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Environment}-high-memory'
+      AlarmDescription: 'Triggers when memory utilization exceeds 85%'
+      MetricName: MemoryUtilization
+      Namespace: !Sub '${CloudWatchNamespace}/${Environment}'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref CloudWatchAlarmTopic
+      TreatMissingData: notBreaching
+
+  HighLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Environment}-high-latency'
+      AlarmDescription: 'Triggers when response time exceeds 500ms'
+      MetricName: ResponseTime
+      Namespace: !Sub '${CloudWatchNamespace}/${Environment}'
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 500
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions:
+        - !Ref CloudWatchAlarmTopic
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApiGatewayUrl:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${ObservabilityApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/'
+    Export:
+      Name: !Sub '${AWS::StackName}-ApiUrl'
+
+  IncidentsTableName:
+    Description: DynamoDB Incidents Table
+    Value: !Ref IncidentsTable
+
+  AlertConfigTableName:
+    Description: DynamoDB Alert Config Table
+    Value: !Ref AlertConfigTable
+
+  AuditLogTableName:
+    Description: DynamoDB Audit Log Table
+    Value: !Ref AuditLogTable
+
+  ServiceHealthTableName:
+    Description: DynamoDB Service Health Table
+    Value: !Ref ServiceHealthTable
+
+  CriticalAlertsTopicArn:
+    Description: SNS Topic for Critical Alerts
+    Value: !Ref CriticalAlertsTopic
+
+  WarningAlertsTopicArn:
+    Description: SNS Topic for Warning Alerts
+    Value: !Ref WarningAlertsTopic
